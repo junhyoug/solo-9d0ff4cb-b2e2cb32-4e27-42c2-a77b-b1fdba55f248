@@ -16,11 +16,15 @@ from .state import DrillError, LinkName, state
 
 app = FastAPI(
     title="园区 IPv6 双上联切换演练（单网段）",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "录入旧线/新线两条上联的 /64 前缀、租约截止与链路状态，"
         "从旧线正常通告开始；支持推进虚拟时间、续租、改链路状态、执行切换，"
-        "并查询当前 RA 通告前缀/寿命与指定源地址的出口选路。"
+        "并查询当前 RA 通告前缀/寿命与指定源地址的出口选路。\n\n"
+        "**IPv6 分片试发**：用源地址开一笔试发，逐片提交字节偏移/长度/末片标记；"
+        "收端从首片实际送达起等待 60 虚拟秒，到截止同刻仍未收齐即超时；"
+        "末片先到也要等齐从偏移 0 到包尾的字节；送达分片重叠或与末片划定的包尾"
+        "冲突则整包失败；上联掉线时丢失的片按同一片参数补发。"
     ),
 )
 
@@ -44,10 +48,24 @@ class LinkStateRequest(BaseModel):
     online: bool = Field(..., description="true=在线，false=离线")
 
 
+class StartSendRequest(BaseModel):
+    source: str = Field(
+        ...,
+        description="发起试发的 IPv6 源地址，必须属于已录入的某个 /64 前缀",
+        examples=["2001:db8:1::abcd"],
+    )
+
+
+class FragmentRequest(BaseModel):
+    offset: int = Field(..., description="该片在整包中的字节偏移（≥0）", examples=[0])
+    length: int = Field(..., description="该片的字节长度（>0）", examples=[1200])
+    last: bool = Field(..., description="是否为末片（末片决定整包包尾）", examples=[False])
+
+
 @app.exception_handler(DrillError)
 async def drill_error_handler(_request, exc: DrillError) -> JSONResponse:
     return JSONResponse(
-        status_code=409,
+        status_code=exc.http_status,
         content={"error": exc.reason, "message": exc.message},
     )
 
@@ -120,7 +138,68 @@ def status(
     return payload
 
 
-@app.post("/reset", tags=["初始化"], summary="清空演练状态")
+@app.post("/reset", tags=["初始化"], summary="清空演练状态（原试发编号失效）")
 def reset() -> dict:
     state.reset()
     return {"reset": True, "initialized": False, "now": 0, "switched": False}
+
+
+# ---- IPv6 分片试发 -----------------------------------------------------
+
+
+@app.post(
+    "/sends",
+    status_code=201,
+    tags=["分片试发"],
+    summary="用源地址开一笔分片试发",
+)
+def start_send(req: StartSendRequest) -> dict:
+    send = state.start_fragment_send(req.source)
+    return state.send_view(send)
+
+
+@app.post(
+    "/sends/{send_id}/fragments",
+    tags=["分片试发"],
+    summary="提交一片（按提交时源地址选路；掉线的片恢复后原样补发）",
+)
+def submit_fragment(send_id: str, req: FragmentRequest) -> dict:
+    delivered, lost_reason, accepted, send = state.submit_fragment(
+        send_id, req.offset, req.length, req.last
+    )
+    return {
+        "send_id": send_id,
+        "submitted": {
+            "offset": req.offset,
+            "length": req.length,
+            "last": req.last,
+        },
+        "delivered": delivered,
+        "lost_reason": lost_reason,
+        "accepted": accepted,
+        **state.send_view(send),
+    }
+
+
+@app.post(
+    "/sends/{send_id}/resend",
+    tags=["分片试发"],
+    summary="把该试发记录中丢失的片按原偏移/长度/末片标记全部补发",
+)
+def resend_lost(send_id: str) -> dict:
+    results, send = state.resend_lost_fragments(send_id)
+    return {
+        "send_id": send_id,
+        "resent_count": len(results),
+        "results": results,
+        **state.send_view(send),
+    }
+
+
+@app.get(
+    "/sends/{send_id}",
+    tags=["分片试发"],
+    summary="按试发编号查询重组状态、缺失范围与失败/超时原因",
+)
+def get_send(send_id: str) -> dict:
+    return state.send_view(state.get_fragment_send(send_id))
