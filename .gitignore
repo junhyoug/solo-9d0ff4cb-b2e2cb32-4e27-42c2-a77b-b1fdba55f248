@@ -1,0 +1,6 @@
+.pylibs/
+.vendor/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
